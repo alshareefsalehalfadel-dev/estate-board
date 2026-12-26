@@ -1,0 +1,25 @@
+# Build artifacts
+bin/
+obj/
+out/
+
+# Local SQLite databases & backups
+*.db
+*.db-wal
+*.db-shm
+*.bak.db
+
+# Visual Studio / IDE files
+.vs/
+*.user
+*.suo
+*.sln.docstates
+.vscode/
+
+# Windows shortcuts & OS metadata
+*.lnk
+Thumbs.db
+desktop.ini
+
+# PowerShell cache
+Microsoft/
