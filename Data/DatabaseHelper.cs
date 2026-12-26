@@ -34,7 +34,10 @@ public static class DatabaseHelper
     public static string DbPath { get; private set; } = Path.Combine(
         AppDomain.CurrentDomain.BaseDirectory, "EstateBoard.db");
 
-    public static string ConnectionString => $"Data Source={DbPath}";
+    public static string ConnectionString => new SqliteConnectionStringBuilder
+    {
+        DataSource = DbPath
+    }.ToString();
 
     public static void UseCustomDatabasePath(string customDbPath)
     {
@@ -142,12 +145,39 @@ public static class DatabaseHelper
 
     private static void ApplySafeMigrations(SqliteConnection connection)
     {
-        EnsureColumn(connection, "Units", "UnitType", "TEXT NOT NULL DEFAULT 'Apartment'");
-        EnsureColumn(connection, "Units", "Rooms", "INTEGER NOT NULL DEFAULT 3");
+        var unitCols = GetTableColumns(connection, "PRAGMA table_info(Units);");
+        if (!unitCols.Contains("UnitType"))
+        {
+            using var alter = connection.CreateCommand();
+            alter.CommandText = "ALTER TABLE Units ADD COLUMN UnitType TEXT NOT NULL DEFAULT 'Apartment';";
+            alter.ExecuteNonQuery();
+        }
+        if (!unitCols.Contains("Rooms"))
+        {
+            using var alter = connection.CreateCommand();
+            alter.CommandText = "ALTER TABLE Units ADD COLUMN Rooms INTEGER NOT NULL DEFAULT 3;";
+            alter.ExecuteNonQuery();
+        }
 
-        EnsureColumn(connection, "Installments", "PaidAmount", "NUMERIC NOT NULL DEFAULT 0");
-        EnsureColumn(connection, "Installments", "PaymentMethod", "TEXT NOT NULL DEFAULT 'Cash'");
-        EnsureColumn(connection, "Installments", "ReferenceNumber", "TEXT NOT NULL DEFAULT ''");
+        var instCols = GetTableColumns(connection, "PRAGMA table_info(Installments);");
+        if (!instCols.Contains("PaidAmount"))
+        {
+            using var alter = connection.CreateCommand();
+            alter.CommandText = "ALTER TABLE Installments ADD COLUMN PaidAmount NUMERIC NOT NULL DEFAULT 0;";
+            alter.ExecuteNonQuery();
+        }
+        if (!instCols.Contains("PaymentMethod"))
+        {
+            using var alter = connection.CreateCommand();
+            alter.CommandText = "ALTER TABLE Installments ADD COLUMN PaymentMethod TEXT NOT NULL DEFAULT 'Cash';";
+            alter.ExecuteNonQuery();
+        }
+        if (!instCols.Contains("ReferenceNumber"))
+        {
+            using var alter = connection.CreateCommand();
+            alter.CommandText = "ALTER TABLE Installments ADD COLUMN ReferenceNumber TEXT NOT NULL DEFAULT '';";
+            alter.ExecuteNonQuery();
+        }
 
         // Backfill PaidAmount for legacy rows that were marked IsPaid = 1 before partial payments existed
         using var backfill = connection.CreateCommand();
@@ -155,31 +185,29 @@ public static class DatabaseHelper
         backfill.ExecuteNonQuery();
     }
 
-    private static void EnsureColumn(SqliteConnection connection, string tableName, string columnName, string columnDef)
+    private static HashSet<string> GetTableColumns(SqliteConnection connection, string pragmaLiteral)
     {
         var existingCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        using (var cmd = connection.CreateCommand())
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = pragmaLiteral switch
         {
-            cmd.CommandText = $"PRAGMA table_info({tableName});";
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
-            {
-                existingCols.Add(reader.GetString(1));
-            }
-        }
-
-        if (!existingCols.Contains(columnName))
+            "PRAGMA table_info(Units);" => "PRAGMA table_info(Units);",
+            "PRAGMA table_info(Installments);" => "PRAGMA table_info(Installments);",
+            _ => throw new ArgumentOutOfRangeException(nameof(pragmaLiteral), "Unsupported table metadata query.")
+        };
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
         {
-            using var alter = connection.CreateCommand();
-            alter.CommandText = $"ALTER TABLE {tableName} ADD COLUMN {columnName} {columnDef};";
-            alter.ExecuteNonQuery();
+            existingCols.Add(reader.GetString(1));
         }
+        return existingCols;
     }
 
     public static void BackupDatabase(string destinationPath)
     {
         using var source = GetConnection();
-        using var destination = new SqliteConnection($"Data Source={destinationPath}");
+        var destConnStr = new SqliteConnectionStringBuilder { DataSource = destinationPath }.ToString();
+        using var destination = new SqliteConnection(destConnStr);
         destination.Open();
         source.BackupDatabase(destination);
     }
@@ -189,7 +217,13 @@ public static class DatabaseHelper
         if (!File.Exists(sourceBackupPath))
             throw new FileNotFoundException("Backup file not found.", sourceBackupPath);
 
-        using (var testConn = new SqliteConnection($"Data Source={sourceBackupPath};Mode=ReadOnly"))
+        var readOnlyConnStr = new SqliteConnectionStringBuilder
+        {
+            DataSource = sourceBackupPath,
+            Mode = SqliteOpenMode.ReadOnly
+        }.ToString();
+
+        using (var testConn = new SqliteConnection(readOnlyConnStr))
         {
             testConn.Open();
             using var check = testConn.CreateCommand();
@@ -210,7 +244,7 @@ public static class DatabaseHelper
 
         SqliteConnection.ClearAllPools();
 
-        using var src = new SqliteConnection($"Data Source={sourceBackupPath};Mode=ReadOnly");
+        using var src = new SqliteConnection(readOnlyConnStr);
         src.Open();
         using var dst = new SqliteConnection(ConnectionString);
         dst.Open();

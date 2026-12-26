@@ -1,0 +1,102 @@
+name: Blue Team Security & Production Defense Scan
+
+on:
+  push:
+    branches: [main, master, "release/**", "compliance-fixes"]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blue-team-scan-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  semgrep-sast:
+    name: Semgrep (Security Audit, Secrets, OWASP & C#)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+
+      - name: Run Semgrep SAST & C# rule packs
+        shell: bash
+        run: |
+          set -euo pipefail
+          uvx semgrep scan \
+            --config p/security-audit \
+            --config p/secrets \
+            --config p/owasp-top-ten \
+            --config p/csharp \
+            --error \
+            --metrics=off \
+            .
+
+  secrets-scan:
+    name: Secrets Scan (Gitleaks + TruffleHog)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full git history
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks secrets scan
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run TruffleHog verified & unknown secrets scan (diff)
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.event.before != '' && github.event.before != '0000000000000000000000000000000000000000')
+        uses: trufflesecurity/trufflehog@de08ba546b29b41af0a67d8eb5e2e85f60182a3c # main
+        with:
+          path: ./
+          base: ${{ github.event.pull_request.base.sha || github.event.before }}
+          head: ${{ github.event.pull_request.head.sha || github.sha }}
+          extra_args: --results=verified,unknown
+
+      - name: Run TruffleHog verified & unknown secrets scan (full repo)
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.event.before == '' || github.event.before == '0000000000000000000000000000000000000000'))
+        uses: trufflesecurity/trufflehog@de08ba546b29b41af0a67d8eb5e2e85f60182a3c # main
+        with:
+          path: ./
+          extra_args: --results=verified,unknown
+
+  dotnet-build-and-audit:
+    name: .NET 8 Build & NuGet Vulnerability Audit
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Restore dependencies
+        shell: pwsh
+        run: dotnet restore EstateBoard.csproj
+
+      - name: Build Release
+        shell: pwsh
+        run: dotnet build EstateBoard.csproj -c Release --no-restore
+
+      - name: Audit NuGet packages (transitive included)
+        shell: pwsh
+        run: |
+          $output = dotnet list EstateBoard.csproj package --vulnerable --include-transitive 2>&1 | Out-String
+          Write-Host $output
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+          if ($output -match 'has the following vulnerable packages') {
+            Write-Error "Vulnerable NuGet package(s) detected."
+            exit 1
+          }
